@@ -286,7 +286,8 @@ para \
     "EK60 / EK80 echosounders." \
     "" \
     "This script gets your workstation ready: it installs the AA-SI tools" \
-    "and the in-terminal assistant 'aa-help'. Most of it runs unattended." \
+    "and the in-terminal assistant 'aa-help', and mounts the prod data" \
+    "bucket read-only. Most of it runs unattended." \
     "" \
     "Total time: about 2–4 minutes on a fresh GCP image, faster on re-run." \
     "If a step looks slow, check the line below the spinner — it shows live" \
@@ -1008,6 +1009,293 @@ fi
 
 
 # ---------------------------------------------------------------------------
+# 12a. Mount the prod data bucket read-only (Cloud Storage FUSE).
+#
+# Makes gs://ggn-nmfs-aa-prod-1-data readable as ordinary files at
+# ~/ggn-nmfs-aa-prod-1-data, so tools and notebooks can open prod data where
+# it sits instead of downloading it first. The mount is read-only, so
+# nothing on the workstation can change or delete prod objects through it.
+#
+# Cloud Workstations keep only /home across restarts. The gcsfuse package,
+# its apt repo and the mount itself all live outside /home, so every
+# restart wipes them. This script deletes itself afterwards and can't put
+# them back. The work is therefore done by a small helper,
+# ~/.local/bin/aa-mount-prod, which does persist. It installs gcsfuse if
+# it's missing, mounts the bucket if it isn't mounted, and is safe to run
+# at any time. A block added to ~/.bashrc runs it in the background when a
+# terminal opens, so the mount comes back on its own after a restart.
+# Scripts that need the data can call it as a "make sure it's there" step:
+#
+#     PROD=$(aa-mount-prod) || exit 1    # waits until mounted, prints path
+#
+# Changes from the standalone gcsfuse installer this section replaces:
+#   - The apt signing key goes in /usr/share/keyrings and the repo is
+#     pinned to it with signed-by=, as in Google's current install docs.
+#     `apt-key add` is deprecated and gone from newer Debian/Ubuntu releases.
+#   - --implicit-dirs is on. Without it, folders that exist only as object
+#     name prefixes (the usual case for data uploaded by scripts or gsutil)
+#     don't appear under the mount.
+#   - The mount point is an absolute path, and a healthy existing mount is
+#     left alone, so re-running is safe.
+#   - Failures are reported, not swallowed. Setup continues either way, and
+#     the summary table shows what happened.
+#
+# This runs after the sample-.raw fetch because mounting, like aa-raw,
+# needs GCP credentials.
+# ---------------------------------------------------------------------------
+
+PROD_BUCKET="ggn-nmfs-aa-prod-1-data"
+PROD_MOUNT_POINT="$HOME/$PROD_BUCKET"
+AA_MOUNT_HELPER="$HOME/.local/bin/aa-mount-prod"
+
+section "Mounting the prod data bucket (read-only)"
+note "Makes gs://$PROD_BUCKET browsable at ~/$PROD_BUCKET without downloading anything. It's read-only, so nothing here can change prod data, and it re-mounts on its own after a workstation restart."
+
+mkdir -p "$(dirname "$AA_MOUNT_HELPER")" "$HOME/.cache"
+
+# The helper is written from a quoted heredoc (nothing expands here), then
+# sed fills in the two @PLACEHOLDERS@ so the bucket and path are defined in
+# one place: the variables above.
+sed -e "s|@PROD_BUCKET@|$PROD_BUCKET|g" \
+    -e "s|@PROD_MOUNT_POINT@|$PROD_MOUNT_POINT|g" \
+    > "$AA_MOUNT_HELPER" <<'SHEOF'
+#!/usr/bin/env bash
+# aa-mount-prod: keep gs://@PROD_BUCKET@ mounted read-only at
+# @PROD_MOUNT_POINT@
+#
+#   aa-mount-prod [mount]   install gcsfuse if missing, mount if not mounted,
+#                           then print the mount path on stdout
+#   aa-mount-prod install   only make sure gcsfuse is installed
+#   aa-mount-prod status    print the mount state; exit 0 if mounted, 1 if not
+#   aa-mount-prod unmount   unmount
+#
+# Safe to run at any time, as often as you like. In a script, use it as a
+# "make sure the data is there" step:
+#
+#   PROD=$(aa-mount-prod) || exit 1
+#   ls "$PROD"
+#
+# Why this exists: Cloud Workstations keep only /home across restarts, so
+# gcsfuse (under /usr), its apt repo (under /etc) and the mount itself are
+# gone after every restart. This helper lives in ~/.local/bin, which
+# persists, and puts them back. ~/.bashrc runs it in the background when a
+# terminal opens.
+#
+# Set AA_PROD_BUCKET / AA_PROD_MOUNT to point it at a different bucket/path.
+#
+# Written by AA-SI init.sh. Re-running setup overwrites this file.
+
+set -euo pipefail
+
+BUCKET="${AA_PROD_BUCKET:-@PROD_BUCKET@}"
+MOUNT_POINT="${AA_PROD_MOUNT:-@PROD_MOUNT_POINT@}"
+KEYRING=/usr/share/keyrings/cloud.google.asc
+SOURCES=/etc/apt/sources.list.d/gcsfuse.list
+LOCK_FILE="$HOME/.cache/aa-mount-prod.lock"
+
+log() { printf 'aa-mount-prod: %s\n' "$*" >&2; }
+
+# With no terminal to type a password into (the ~/.bashrc hook, init.sh's
+# spinner), a sudo prompt would hang forever. `sudo -n` fails fast instead.
+if [[ -t 0 ]]; then SUDO=(sudo); else SUDO=(sudo -n); fi
+apt_get() { "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get "$@"; }
+
+# "Listed" means the kernel has something mounted there. "Healthy" means it
+# also responds. If the gcsfuse process behind a mount dies, the mount stays
+# listed but every access fails with "Transport endpoint is not connected".
+is_listed()  { grep -qs " $MOUNT_POINT " /proc/mounts; }
+is_healthy() { is_listed && stat "$MOUNT_POINT" >/dev/null 2>&1; }
+
+fusermount_bin() { command -v fusermount3 || command -v fusermount; }
+
+take_lock() {
+    # Several terminals opening at once (typical right after a restart)
+    # would otherwise race to install and mount. Later callers wait here,
+    # then find the work already done.
+    command -v flock >/dev/null 2>&1 || return 0
+    mkdir -p "$(dirname "$LOCK_FILE")"
+    exec 9>"$LOCK_FILE"
+    if ! flock -w 300 9; then
+        log "another aa-mount-prod has been running for 5 minutes; giving up."
+        exit 1
+    fi
+}
+
+install_gcsfuse() {
+    if ! command -v gcsfuse >/dev/null 2>&1; then
+        local codename
+        # shellcheck source=/dev/null
+        codename=$( (. /etc/os-release && echo "${VERSION_CODENAME:-}") 2>/dev/null || true)
+        if [[ -z "$codename" ]]; then
+            codename=$(lsb_release -cs 2>/dev/null || true)
+        fi
+        if [[ -z "$codename" ]]; then
+            log "can't tell which Debian/Ubuntu release this is, so can't pick a gcsfuse repo."
+            return 1
+        fi
+        log "installing gcsfuse from Google's gcsfuse-$codename apt repo..."
+
+        if ! curl -fsSL --connect-timeout 10 https://packages.cloud.google.com/apt/doc/apt-key.gpg \
+                | "${SUDO[@]}" tee "$KEYRING" >/dev/null; then
+            log "couldn't download Google's apt signing key."
+            return 1
+        fi
+        echo "deb [signed-by=$KEYRING] https://packages.cloud.google.com/apt gcsfuse-$codename main" \
+            | "${SUDO[@]}" tee "$SOURCES" >/dev/null
+
+        # Other sources on the image can fail to refresh (init.sh step 1
+        # removes one, but a restart brings it back). Don't stop on that:
+        # the install below is the real test.
+        apt_get update -qq || log "apt-get update reported errors; trying the install anyway."
+        if ! apt_get install -y -qq gcsfuse; then
+            # Most likely Google doesn't publish gcsfuse for this release.
+            # Remove the source so it can't break later apt-get updates.
+            "${SUDO[@]}" rm -f "$SOURCES"
+            log "gcsfuse didn't install. Is there a gcsfuse-$codename repo for this release?"
+            return 1
+        fi
+    fi
+
+    # Mounting as a regular user goes through fusermount. The gcsfuse
+    # package normally pulls it in; this makes sure.
+    if ! fusermount_bin >/dev/null; then
+        apt_get update -qq || true
+        if ! apt_get install -y -qq fuse3; then
+            log "couldn't install fuse3, which provides fusermount3."
+            return 1
+        fi
+    fi
+}
+
+do_mount() {
+    if is_healthy; then
+        echo "$MOUNT_POINT"
+        return 0
+    fi
+    if is_listed; then
+        log "clearing a dead mount at $MOUNT_POINT"
+        local fm
+        fm=$(fusermount_bin) && "$fm" -uz "$MOUNT_POINT" 2>/dev/null \
+            || "${SUDO[@]}" umount -l "$MOUNT_POINT" \
+            || true
+    fi
+
+    install_gcsfuse || return 1
+    mkdir -p "$MOUNT_POINT"
+
+    log "mounting gs://$BUCKET at $MOUNT_POINT (read-only)..."
+    # gcsfuse leaves a background process running to serve the mount, and
+    # that process inherits our open file descriptors. So:
+    #   - its output goes to a temp file, not our stdout, so a caller doing
+    #     PROD=$(aa-mount-prod) never waits on that process;
+    #   - 9>&- closes the lock fd for it. Otherwise it would hold the lock
+    #     for as long as the mount lives, and every later run would stall.
+    local out rc=0
+    out=$(mktemp)
+    gcsfuse -o ro --implicit-dirs "$BUCKET" "$MOUNT_POINT" \
+        </dev/null >"$out" 2>&1 9>&- || rc=$?
+    if (( rc != 0 )); then
+        tail -n 20 "$out" >&2
+        rm -f "$out"
+        log "mount failed (exit $rc)."
+        return "$rc"
+    fi
+    rm -f "$out"
+    echo "$MOUNT_POINT"
+}
+
+do_unmount() {
+    if ! is_listed; then
+        log "nothing is mounted at $MOUNT_POINT"
+        return 0
+    fi
+    local fm
+    if ! fm=$(fusermount_bin); then
+        log "fusermount not found; can't unmount."
+        return 1
+    fi
+    "$fm" -u "$MOUNT_POINT"
+}
+
+case "${1:-mount}" in
+    mount)
+        # Fast path: already mounted means no lock and no waiting.
+        if is_healthy; then echo "$MOUNT_POINT"; exit 0; fi
+        take_lock
+        do_mount
+        ;;
+    install)
+        take_lock
+        install_gcsfuse
+        gcsfuse --version >&2 || true
+        ;;
+    status)
+        if is_healthy; then
+            echo "mounted: gs://$BUCKET at $MOUNT_POINT (read-only)"
+        elif is_listed; then
+            echo "broken: $MOUNT_POINT is mounted but not responding. Run 'aa-mount-prod' to fix it."
+            exit 1
+        else
+            echo "not mounted: gs://$BUCKET. Run 'aa-mount-prod' to mount it."
+            exit 1
+        fi
+        ;;
+    unmount|umount)
+        do_unmount
+        ;;
+    -h|--help|help)
+        sed -n '2,/^$/{s/^# \{0,1\}//;p}' "$0"
+        ;;
+    *)
+        log "unknown command '$1'. Use: mount, install, status, unmount."
+        exit 2
+        ;;
+esac
+SHEOF
+chmod +x "$AA_MOUNT_HELPER"
+success "wrote $AA_MOUNT_HELPER  (install + mount helper)"
+
+# Re-mount hook in ~/.bashrc. Any block from an earlier run is removed
+# first, so re-running setup replaces it instead of stacking copies.
+BASHRC="$HOME/.bashrc"
+touch "$BASHRC"
+sed -i '/^# >>> AA-SI prod bucket mount >>>$/,/^# <<< AA-SI prod bucket mount <<<$/d' "$BASHRC"
+cat >> "$BASHRC" <<'RCEOF'
+# >>> AA-SI prod bucket mount >>>
+# Cloud Workstations wipe everything outside /home on restart, including
+# gcsfuse and the read-only mount of the prod data bucket. This puts them
+# back in the background when a terminal opens. Right after a restart it
+# can take a minute while gcsfuse reinstalls; otherwise it's instant.
+# Log: ~/.cache/aa-mount-prod.log. Written by AA-SI init.sh; re-running
+# setup replaces this block.
+if [[ $- == *i* && -x "$HOME/.local/bin/aa-mount-prod" ]] \
+        && ! "$HOME/.local/bin/aa-mount-prod" status >/dev/null 2>&1; then
+    mkdir -p "$HOME/.cache"
+    ( "$HOME/.local/bin/aa-mount-prod" mount </dev/null >>"$HOME/.cache/aa-mount-prod.log" 2>&1 & )
+fi
+# <<< AA-SI prod bucket mount <<<
+RCEOF
+success "added a re-mount hook to ~/.bashrc  (brings the mount back after restarts)"
+
+if spin_pretty "installing Cloud Storage FUSE (gcsfuse)" "$AA_MOUNT_HELPER" install; then
+    gcsfuse_version=$(gcsfuse --version 2>/dev/null | head -n 1 | awk '{print $3}' || true)
+    RESULTS[gcsfuse]="installed (${gcsfuse_version:-version unknown})"
+
+    if spin_pretty "mounting gs://$PROD_BUCKET read-only" "$AA_MOUNT_HELPER" mount; then
+        success "prod data is at $PROD_MOUNT_POINT (read-only)"
+        RESULTS[prod-mount]="mounted read-only"
+    else
+        warn "couldn't mount gs://$PROD_BUCKET. If the error above mentions permission or 403, this account can't read that bucket yet: ask for access, then run 'aa-mount-prod'. If it mentions credentials, run 'gcloud auth application-default login' once, then 'aa-mount-prod'."
+        RESULTS[prod-mount]="failed"
+    fi
+else
+    warn "gcsfuse didn't install, so the prod bucket isn't mounted. Run 'aa-mount-prod' later to retry; it prints its errors directly."
+    RESULTS[gcsfuse]="FAILED"
+    RESULTS[prod-mount]="skipped (no gcsfuse)"
+fi
+
+
+# ---------------------------------------------------------------------------
 # 13. Closing block.
 # ===========================================================================
 
@@ -1032,8 +1320,11 @@ if [[ $PLAIN_MODE -eq 0 ]]; then
         "  2.  aa-help --reindex                           # build the local knowledge DB (one-time)" \
         "  3.  aa-help \"what does aa-mvbs do?\"             # try it" \
         "  4.  aa-workbench --open                         # open the browser workspace" \
+        "  5.  ls ~/ggn-nmfs-aa-prod-1-data                # browse prod data (read-only)" \
         "" \
         "(GCP credentials are read from your environment. If aa-raw or aa-help complain about auth, run 'gcloud auth application-default login' once.)" \
+        "" \
+        "The prod bucket re-mounts on its own after a workstation restart, as soon as you open a terminal. 'aa-mount-prod status' checks it; 'aa-mount-prod' mounts it on demand." \
         "" \
         "Day-to-day, you'll mostly use 'aa-help' for guidance and the 'aa-*'" \
         "commands for actual data processing. 'aa-help --help' lists everything." \
@@ -1048,7 +1339,9 @@ if [[ $PLAIN_MODE -eq 0 ]]; then
         "Knowledge directory:  $AA_DOCS_HOME" \
         "Repo prompts cache:   $REPO_PROMPTS_DIR" \
         "aa-help config:       $AA_HELP_CONFIG" \
-        "IPython startup:      $IPYTHON_STARTUP_DIR"
+        "IPython startup:      $IPYTHON_STARTUP_DIR" \
+        "Prod data (ro):       $PROD_MOUNT_POINT" \
+        "Mount helper:         $AA_MOUNT_HELPER"
 else
     printf '\n=== Setup summary ===\n\n'
     for k in $(printf '%s\n' "${!RESULTS[@]}" | sort); do
@@ -1062,9 +1355,14 @@ You're all set. Here's what to do first:
   2.  aa-help --reindex                           # build the local knowledge DB
   3.  aa-help "what does aa-mvbs do?"             # try it
   4.  aa-workbench --open                         # open the browser workspace
+  5.  ls ~/ggn-nmfs-aa-prod-1-data                # browse prod data (read-only)
 
 (GCP credentials are read from your environment. If aa-raw or aa-help
 complain about auth, run 'gcloud auth application-default login' once.)
+
+The prod bucket re-mounts on its own after a workstation restart, as soon
+as you open a terminal. 'aa-mount-prod status' checks it; 'aa-mount-prod'
+mounts it on demand.
 
 Day-to-day, you'll mostly use 'aa-help' for guidance and the 'aa-*' commands
 for actual data processing. 'aa-help --help' lists everything.
@@ -1081,6 +1379,8 @@ Knowledge directory:  $AA_DOCS_HOME
 Repo prompts cache:   $REPO_PROMPTS_DIR
 aa-help config:       $AA_HELP_CONFIG
 IPython startup:      $IPYTHON_STARTUP_DIR
+Prod data (ro):       $PROD_MOUNT_POINT
+Mount helper:         $AA_MOUNT_HELPER
 EOF
 fi
 
