@@ -220,9 +220,12 @@ spin_pretty() {
 
         line=""
         if [[ -s "$logfile" ]]; then
+            # grep -a: `tail -c` can cut a multi-byte character (pip's
+            # progress bar) in half, and grep then calls the input binary and
+            # prints "binary file matches" instead of the line.
             line=$(tail -c 4000 "$logfile" 2>/dev/null \
                 | tr -d '\r' \
-                | grep -v '^[[:space:]]*$' \
+                | grep -a -v '^[[:space:]]*$' 2>/dev/null \
                 | tail -n 1 \
                 | tr -dc '[:print:][:space:]' \
                 | cut -c1-"$max_tail")
@@ -464,77 +467,66 @@ aggregate_prompts_from_repo "https://github.com/nmfs-ost/AA-SI_KMeans" "AA-SI_KM
 #
 # echosms: standard PyPI install, no surprises.
 #
-# echoregions: needs special handling. The 0.2.3 wheel on PyPI has two
-# problems we've hit repeatedly in this environment:
+# echoregions: the 0.2.3 wheel on PyPI had two problems in this
+# environment: it could ship without `_echoregions_version.py` (so
+# `import echoregions` failed), and it pinned `zarr<3`, which pip honoured by
+# downgrading zarr and breaking echopype 0.11+ (a zarr-3 API). We used to
+# install from the GitHub main branch to get both fixes.
 #
-#   1) The wheel sometimes ships without `_echoregions_version.py`, the
-#      version-stub module that `setuptools-scm` is supposed to generate
-#      at build time. When that file is missing, `import echoregions`
-#      raises ModuleNotFoundError immediately — every aa-* tool that
-#      touches echoregions fails before it can do anything.
-#
-#   2) The 0.2.3 wheel pins `zarr<3` in its metadata. echopype 0.11+
-#      requires `zarr>=3` (uses zarr.codecs.BloscCodec, a zarr-3 API).
-#      pip cannot satisfy both, so `pip install echoregions` will
-#      downgrade zarr and silently break echopype.
-#
-# Both problems are already fixed on the project's `main` branch but no
-# release has been cut yet. So we install from git instead of PyPI:
-# building from a git checkout lets setuptools-scm read tags and emit
-# the version stub correctly, AND we pick up the loosened `zarr<4` pin.
-#
-# If git install fails (network, transient build issue), we fall back
-# to the PyPI wheel and patch around the version-stub bug if it bites.
+# 0.2.4 (2026) is released with both fixed (it requires zarr>=3 and ships
+# the version file), so it now comes from PyPI, with GitHub main only if
+# PyPI can't be reached. Two things to keep:
+#   - Never --force-reinstall it WITH its dependencies. That reinstalls
+#     numpy, pandas, xarray, zarr, numcodecs, dask… at whatever is newest,
+#     underneath aalibrary's own pins (it moved numcodecs off aalibrary's
+#     pinned 0.15.1 on every run).
+#   - echoregions has no `__version__`; its version is in its package
+#     metadata. Checking `echoregions.__version__` made every good install
+#     look broken and sent it down the fallback.
 # ---------------------------------------------------------------------------
 
 section "Installing echosms and echoregions"
-note "Sister libraries for scattering models (echosms) and Echoview region handling (echoregions). echoregions is installed from its GitHub main branch, not PyPI — see the comment above this section in init.sh for why."
+note "Sister libraries for scattering models (echosms) and Echoview region handling (echoregions)."
 
 spin_pretty "installing echosms (PyPI)" pip install --no-cache-dir echosms
 RESULTS[pkg-echosms]="installed"
 
 # These are wrapped in functions so spin_pretty can run them as a single
 # command and capture their full output for its tail-of-log display.
+_install_echoregions() {
+    pip install --no-cache-dir --upgrade "echoregions>=0.2.4" \
+        && _restore_echoregions_version_file
+}
+
 _install_echoregions_from_git() {
-    pip install --no-cache-dir --force-reinstall \
-        "git+https://github.com/OSOceanAcoustics/echoregions.git@main"
+    pip install --no-cache-dir --upgrade \
+        "echoregions @ git+https://github.com/OSOceanAcoustics/echoregions.git@main" \
+        && _restore_echoregions_version_file
+}
+
+_restore_echoregions_version_file() {
+    # Earlier versions of this script could overwrite echoregions' own
+    # _echoregions_version.py with a stub ("0.0.0+stub"); reinstalling
+    # echoregions alone (--no-deps) puts the real one back.
+    if python -c "import _echoregions_version as v, sys; sys.exit(0 if 'stub' in str(v.version) else 1)" 2>/dev/null; then
+        pip install --no-cache-dir --force-reinstall --no-deps "echoregions>=0.2.4"
+    fi
 }
 
 _verify_echoregions() {
-    python -c "import echoregions; print('echoregions', echoregions.__version__)"
+    python -c "import importlib.metadata as m, echoregions; print('echoregions', m.version('echoregions'))"
 }
 
-_write_echoregions_version_stub() {
-    # Last-ditch fix for the missing _echoregions_version.py case.
-    # We only call this if the import is failing for that specific reason.
-    local site_pkgs
-    site_pkgs=$(python -c "import site; print(site.getsitepackages()[0])" 2>/dev/null || true)
-    if [[ -n "$site_pkgs" && -d "$site_pkgs" ]]; then
-        printf 'version = "0.0.0+stub"\n' > "$site_pkgs/_echoregions_version.py"
-        return 0
-    fi
-    return 1
-}
-
-if spin_pretty "installing echoregions (git main)" _install_echoregions_from_git \
+if spin_pretty "installing echoregions (PyPI)" _install_echoregions \
         && spin_pretty "verifying echoregions import" _verify_echoregions; then
-    RESULTS[pkg-echoregions]="installed (git main)"
+    RESULTS[pkg-echoregions]="installed ($(_verify_echoregions 2>/dev/null | awk '{print $2}'))"
 else
-    warn "echoregions via git main didn't work cleanly — trying PyPI fallback."
-    if spin_pretty "installing echoregions (PyPI fallback)" \
-            pip install --no-cache-dir --force-reinstall echoregions; then
-        if ! _verify_echoregions >/dev/null 2>&1; then
-            warn "import still failing — writing _echoregions_version stub."
-            _write_echoregions_version_stub || true
-        fi
-        if _verify_echoregions >/dev/null 2>&1; then
-            RESULTS[pkg-echoregions]="installed (PyPI + version stub)"
-        else
-            problem "echoregions cannot be imported. aa-evr will not work until this is fixed manually."
-            RESULTS[pkg-echoregions]="FAILED"
-        fi
+    warn "echoregions from PyPI didn't install or import — trying its GitHub main branch."
+    if spin_pretty "installing echoregions (GitHub main)" _install_echoregions_from_git \
+            && spin_pretty "verifying echoregions import" _verify_echoregions; then
+        RESULTS[pkg-echoregions]="installed (GitHub main)"
     else
-        problem "echoregions failed to install from both git and PyPI."
+        problem "echoregions could not be installed or imported. aa-evr will not work until it is."
         RESULTS[pkg-echoregions]="FAILED"
     fi
 fi
@@ -543,21 +535,21 @@ fi
 # ---------------------------------------------------------------------------
 # 7b. Pin zarr to >=3.
 #
-# aalibrary 1.2.0's metadata pins `zarr==2.8.3` (a stale pin from years
-# ago). Depending on install order, pip may honor that pin and downgrade
-# zarr — which immediately breaks echopype 0.11+, since it imports
-# `zarr.codecs.BloscCodec` (a zarr-3 API). Force zarr back to >=3 here,
-# AFTER all the AA-SI packages are installed, so whatever transitive
-# pin tug-of-war happened above is settled in echopype's favor.
-# Pip will print a "dependency conflict" warning about aalibrary's pin;
-# that warning is cosmetic — the code works fine.
+# aalibrary's requirements (src/aalibrary/requirements.txt) allow
+# `zarr>=2.14`, so depending on install order pip can settle on a zarr 2,
+# which breaks echopype 0.11+ (it imports `zarr.codecs.BloscCodec`, a
+# zarr-3 API). Stores the console tools write since zarr 3.1 keep strings
+# as `fixed_length_utf32`, which zarr 3.0.x can't read either. So zarr is
+# set to 3.1 or newer here, AFTER all the AA-SI packages are installed.
+# (aalibrary's old setup.py names `zarr==2.8.3`, but pip doesn't read it:
+# the package is built from pyproject.toml and that requirements file.)
 # ---------------------------------------------------------------------------
 
 section "Pinning zarr to a working version"
-note "aalibrary's metadata pins an old zarr; echopype needs zarr>=3. We force zarr>=3 here so echopype imports cleanly. (Pip will warn about the conflict — that warning is cosmetic and safe to ignore.)"
-spin_pretty "ensuring zarr>=3 is installed" \
-    pip install --no-cache-dir --upgrade "zarr>=3,<4"
-RESULTS[zarr-pin]="zarr>=3,<4"
+note "echopype needs zarr 3, and the stores the aa-* tools write need zarr 3.1 or newer to read. This makes sure that's what is installed."
+spin_pretty "ensuring zarr>=3.1 is installed" \
+    pip install --no-cache-dir --upgrade "zarr>=3.1,<4"
+RESULTS[zarr-pin]="zarr>=3.1,<4"
 
 
 # ---------------------------------------------------------------------------
@@ -569,12 +561,16 @@ note "Importing every key library in one shot. If this fails, the rest of the sc
 
 _verify_stack() {
     python - <<'PY'
+import importlib.metadata
 import sys
 mods = ["echopype", "echoregions", "zarr", "aalibrary"]
 versions = {}
 for m in mods:
     mod = __import__(m)
-    versions[m] = getattr(mod, "__version__", "?")
+    try:
+        versions[m] = importlib.metadata.version(m)
+    except importlib.metadata.PackageNotFoundError:
+        versions[m] = getattr(mod, "__version__", "?")
 for m, v in versions.items():
     print(f"  {m:<14} {v}")
 PY
@@ -892,6 +888,9 @@ note "A browser-based workspace for the aa-* tools: browse NCEI surveys, assembl
 
 WORKBENCH_DIR="$HOME/AA-SI_Workbench"
 WORKBENCH_REPO="https://github.com/nmfs-ost/AA-SI_Workbench"
+# Written by _clone_or_update_workbench (which spin_pretty runs in a
+# subshell) when it leaves the user's checkout as it is, and why.
+WORKBENCH_KEPT="$(mktemp "${TMPDIR:-/tmp}/aa-setup-workbench.XXXXXX")"
 
 _clone_or_update_workbench() {
     # Never let git block on a credential prompt. spin_pretty redirects output
@@ -905,12 +904,33 @@ _clone_or_update_workbench() {
     if [[ -d "$WORKBENCH_DIR/.git" ]]; then
         # --ff-only refuses to invent a merge, which is right — but it also
         # fails hard when the remote history was rewritten (force-push, repo
-        # recreated). A checkout we cloned ourselves has nothing worth
-        # preserving, so re-clone rather than leave the user stuck.
+        # recreated); re-cloning is the way out of that. But this folder is
+        # often the user's own working clone as well, and a pull also fails
+        # when they have uncommitted edits to incoming files, or commits of
+        # their own not on GitHub yet. Those must never be deleted: re-clone
+        # only a checkout that holds nothing of theirs, else leave it as it is.
         if git -C "$WORKBENCH_DIR" pull --ff-only; then
             return 0
         fi
-        echo "pull failed (history rewritten?) — re-cloning"
+        local mine="" ahead
+        if [[ -n "$(git -C "$WORKBENCH_DIR" status --porcelain 2>/dev/null)" ]]; then
+            mine="uncommitted changes or untracked files"
+        fi
+        if git -C "$WORKBENCH_DIR" fetch -q origin 2>/dev/null; then
+            ahead=$(git -C "$WORKBENCH_DIR" rev-list --count '@{upstream}..HEAD' 2>/dev/null) \
+                || ahead="unknown"
+            if [[ "$ahead" != "0" ]]; then
+                mine="${mine:+$mine, and }commits GitHub doesn't have"
+            fi
+        else
+            mine="${mine:+$mine; }no way to compare it with GitHub"
+        fi
+        if [[ -n "$mine" ]]; then
+            echo "pull failed, and $WORKBENCH_DIR has $mine — left exactly as it is"
+            printf '%s\n' "$mine" > "$WORKBENCH_KEPT"
+            return 0
+        fi
+        echo "pull failed (history rewritten?), and nothing in the checkout is yours — re-cloning"
         rm -rf "$WORKBENCH_DIR"
     fi
     git clone "$WORKBENCH_REPO" "$WORKBENCH_DIR" || return 1
@@ -942,6 +962,11 @@ if spin_pretty "fetching the Workbench source" _clone_or_update_workbench \
         && spin_pretty "installing the Workbench into venv313" _install_workbench \
         && spin_pretty "verifying the Workbench imports" _verify_workbench; then
     RESULTS[workbench]="installed"
+    if [[ -s "$WORKBENCH_KEPT" ]]; then
+        warn "$WORKBENCH_DIR couldn't be updated and has $(cat "$WORKBENCH_KEPT"), so it was left exactly as it is (installed as it stands). To update it: commit and push (or stash) your changes, then 'git -C $WORKBENCH_DIR pull --ff-only', or run aa-setup again. (If you're sure nothing in it is yours, delete the folder and run aa-setup again to get a fresh copy.)"
+        RESULTS[workbench]="installed (your checkout, not updated)"
+    fi
+    rm -f "$WORKBENCH_KEPT"
 
     # Compile the browser UI. Build-time only — nothing below runs again
     # when the user launches the Workbench.
@@ -965,6 +990,7 @@ if spin_pretty "fetching the Workbench source" _clone_or_update_workbench \
 else
     problem "the Workbench didn't install. If the clone failed, check that $WORKBENCH_REPO is reachable from this machine — a private repo needs 'gh auth login' here first. Your aa-* command-line tools are unaffected."
     RESULTS[workbench]="FAILED"
+    rm -f "$WORKBENCH_KEPT"
 fi
 
 
